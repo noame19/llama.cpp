@@ -1,15 +1,13 @@
 name: Build llama.cpp (ubuntu 22.04 + CUDA 12.6, glibc 2.35 target)
 
-# Two tarballs, both runnable on the target box:
+# Produces one tarball, runnable on the target box:
 #   Debian 12 / glibc 2.36 / GLIBCXX 3.4.30 / x86-64 AVX2 / NVIDIA driver 615.71.09
 #   (Tesla T10 16GB, sm_75), no CUDA toolkit and no libcublas on the box.
 #
-#   1. llama-<ref>-linux-x64-cuda-full.tar.gz        -> every llama.cpp executable
-#   2. llama-<ref>-linux-x64-cuda-server-only.tar.gz -> only llama-server (+ the
-#                                                       shared libs it dlopens)
+#   llama-<ref>-linux-x64-cuda-full.tar.gz -> every llama.cpp executable + shared libs
 #
-# The build publishes both tarballs straight into a GitHub Release, so they can
-# be downloaded without logging in and never expire.
+# The build publishes the tarball straight into a GitHub Release, so it can be
+# downloaded without logging in and never expires.
 #
 # Why this image: the official ubuntu-cuda prebuilt packages are compiled inside
 # ubuntu 24.04 (glibc 2.38 + GLIBCXX 3.4.32) and ship cudart/cublas as a separate
@@ -156,11 +154,10 @@ jobs:
           done | sort -Vu | tail -3
           echo "== local box for comparison: glibc 2.36 / GLIBCXX 3.4.30 =="
 
-      - name: Package both tarballs
+      - name: Package the tarball
         run: |
           set -eu
           FULL="llama-${REF}-linux-x64-cuda-full"
-          SRV="llama-${REF}-linux-x64-cuda-server-only"
           mkdir -p dist
           COMMIT="$(git -c safe.directory='*' rev-parse HEAD)"
 
@@ -187,7 +184,7 @@ jobs:
             echo "run: ./llama-server -m model.gguf --host 0.0.0.0 --port 8080 -ngl 99"
           }
 
-          # ---- 1) full: every executable + every shared lib
+          # ---- every executable + every shared lib
           mkdir -p full
           cp -a build/bin/. full/
           cp -a LICENSE full/ 2>/dev/null || true
@@ -195,24 +192,18 @@ jobs:
           ldd build/bin/llama-server | sort > full/ldd.txt
           tar -czf "dist/$FULL.tar.gz" -C full .
 
-          # ---- 2) server only: llama-server + exactly the libs it needs
-          # llama-server is a thin launcher: it needs the backend .so files that
-          # sit next to it (RPATH=$ORIGIN), so they travel with it.
-          mkdir -p srv
-          cp -a build/bin/llama-server srv/
-          cp -a build/bin/lib*.so* srv/
-          info > srv/BUILD-INFO.txt
-          ldd build/bin/llama-server | sort > srv/ldd.txt
-          tar -czf "dist/$SRV.tar.gz" -C srv .
-
-          # ---- verify the server-only payload is complete when relocated
+          # ---- verify the payload is complete when relocated
           mkdir -p /tmp/cudastub
           STUB="$(find /usr/local/cuda* -type f -name 'libcuda.so' -path '*stubs*' 2>/dev/null | head -1)"
           [ -n "$STUB" ] && ln -sf "$STUB" /tmp/cudastub/libcuda.so.1 || true
           export LD_LIBRARY_PATH="/tmp/cudastub:${LD_LIBRARY_PATH:-}"
           rm -rf /tmp/relocated && mkdir -p /tmp/relocated
-          tar -xzf "dist/$SRV.tar.gz" -C /tmp/relocated
+          tar -xzf "dist/$FULL.tar.gz" -C /tmp/relocated
           ( cd /tmp/relocated && ./llama-server --version )
+          if ldd /tmp/relocated/llama-server | grep "not found"; then
+            echo "ERROR: payload has unresolved libraries"; exit 1
+          fi
+          echo "OK: payload is complete when relocated"
 
           ( cd dist && sha256sum *.tar.gz > SHA256SUMS.txt )
 
@@ -226,18 +217,15 @@ jobs:
           - NCCL disabled, \`RUNPATH=\$ORIGIN\` (keep the binaries and the \`.so\` files in the same directory)
           - built for \`CMAKE_CUDA_ARCHITECTURES=${{ inputs.cuda_archs }}\` (Tesla T10 / Turing and RTX 40xx), AVX2 CPU baseline
 
-          ### Assets
+          ### Asset
 
-          | file | content |
-          | --- | --- |
-          | \`$FULL.tar.gz\` | every llama.cpp executable + all shared libs |
-          | \`$SRV.tar.gz\` | only \`llama-server\` + the shared libs it loads |
+          \`$FULL.tar.gz\` -> every llama.cpp executable + all shared libs (keep them in one directory).
 
           ### Usage
 
           \`\`\`bash
-          tar xzf $SRV.tar.gz -C llama-server-${REF}
-          cd llama-server-${REF}
+          tar xzf $FULL.tar.gz -C llama-${REF}
+          cd llama-${REF}
           ./llama-server -m /path/to/model.gguf --host 0.0.0.0 --port 8080 -ngl 99
           \`\`\`
 
