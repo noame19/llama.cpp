@@ -220,7 +220,7 @@ jobs:
           cat > notes.md <<EOF
           Self-built \`llama.cpp\` for a Debian 12 / glibc 2.36 box (no CUDA toolkit installed).
 
-          - source: https://github.com/ggml-org/llama.cpp @ \`${REF}\` (commit \`${COMMIT:0:8}\`)
+          - source: https://github.com/ggml-org/llama.cpp @ \`${REF}\` (commit \`$(echo "$COMMIT" | cut -c1-8)\`)
           - build image: \`nvidia/cuda:12.6.2-devel-ubuntu22.04\` -> needs only **glibc 2.35** and **GLIBCXX 3.4.30**
           - CUDA runtime and cuBLAS are linked **statically**, so the only GPU dependency is the driver's \`libcuda.so.1\`
           - NCCL disabled, \`RUNPATH=\$ORIGIN\` (keep the binaries and the \`.so\` files in the same directory)
