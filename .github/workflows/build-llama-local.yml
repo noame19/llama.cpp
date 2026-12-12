@@ -9,6 +9,10 @@ name: Build llama.cpp (ubuntu 22.04 + CUDA 12.6, glibc 2.35 target)
 # The build publishes the tarball straight into a GitHub Release, so it can be
 # downloaded without logging in and never expires.
 #
+# Runs by itself once a week (Saturday 12:00 Asia/Shanghai) on the newest
+# upstream tag, and skips the week when that tag is already released.
+# Manual runs can name any ref, and `force` rebuilds an existing release.
+#
 # Why this image: the official ubuntu-cuda prebuilt packages are compiled inside
 # ubuntu 24.04 (glibc 2.38 + GLIBCXX 3.4.32) and ship cudart/cublas as a separate
 # 594 MB bundle, so they cannot run on the target box. ubuntu 22.04 gives glibc
@@ -17,12 +21,15 @@ name: Build llama.cpp (ubuntu 22.04 + CUDA 12.6, glibc 2.35 target)
 # libcuda.so.1, which the box already has.
 
 on:
+  # every Saturday 04:00 UTC = 12:00 Asia/Shanghai
+  schedule:
+    - cron: '0 4 * * 6'
   workflow_dispatch:
     inputs:
       ref:
-        description: "llama.cpp ref to build (tag / branch / commit)"
-        required: true
-        default: "b13005"
+        description: "llama.cpp ref to build (empty = newest upstream tag)"
+        required: false
+        default: ""
       cuda_archs:
         description: "CMAKE_CUDA_ARCHITECTURES (75 = Turing T4/T10/RTX20, 80/86 = A100/RTX30, 89 = RTX40)"
         required: true
@@ -31,23 +38,84 @@ on:
         description: "release tag to publish into (leave empty for <ref>-cuda126)"
         required: false
         default: ""
+      force:
+        description: "Rebuild even if <ref>-cuda126 already exists"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
-run-name: build ${{ inputs.ref }}
+run-name: build ${{ inputs.ref || 'newest upstream tag' }}
 
 env:
   DEBIAN_FRONTEND: noninteractive
-  REF: ${{ inputs.ref }}
+  UPSTREAM: ggml-org/llama.cpp
+  ARCHS: ${{ inputs.cuda_archs || '75-real;89-real' }}
 
 jobs:
+  pick:
+    name: pick newest upstream tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      ref: ${{ steps.pick.outputs.ref }}
+      skip: ${{ steps.pick.outputs.skip }}
+    steps:
+      - name: Resolve ref and check for an existing release
+        id: pick
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WANT: ${{ inputs.ref }}
+          FORCE: ${{ inputs.force }}
+          REL_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -eu
+          if [ -n "${WANT:-}" ]; then
+            REF="$WANT"
+            AUTO=false
+          else
+            URL="https://github.com/${UPSTREAM}"
+            REF=$(git ls-remote --tags --refs "$URL" 'refs/tags/b*' \
+                  | sed 's#.*refs/tags/##' \
+                  | grep -E '^b[0-9]+$' \
+                  | sort -V | tail -1)
+            AUTO=true
+          fi
+          if [ -z "${REF:-}" ]; then
+            echo "ERROR: could not resolve a ref"; exit 1
+          fi
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+          echo "resolved ref: $REF (auto=$AUTO)"
+
+          if [ -n "${REL_TAG:-}" ]; then
+            REL="$REL_TAG"
+          else
+            REL="${REF}-cuda126"
+          fi
+          echo "release: $REL"
+
+          if [ "$FORCE" = "true" ]; then
+            echo "forced build"
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          elif [ "$AUTO" = "true" ] && gh release view "$REL" \
+                 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "$REL already released, nothing to build this week"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
-    name: build ${{ inputs.ref }} (glibc 2.35 / CUDA 12.6)
+    needs: pick
+    if: needs.pick.outputs.skip == 'false'
+    name: build ${{ needs.pick.outputs.ref }} (glibc 2.35 / CUDA 12.6)
     runs-on: ubuntu-22.04
     timeout-minutes: 240
     container:
       image: nvidia/cuda:12.6.2-devel-ubuntu22.04
+    env:
+      REF: ${{ needs.pick.outputs.ref }}
     steps:
       - name: Make sure git exists inside the container
         run: |
@@ -56,11 +124,11 @@ jobs:
             apt-get install -y --no-install-recommends git ca-certificates
           fi
 
-      - name: Checkout llama.cpp @ ${{ inputs.ref }}
+      - name: Checkout llama.cpp @ ${{ needs.pick.outputs.ref }}
         uses: actions/checkout@v6
         with:
           repository: ggml-org/llama.cpp
-          ref: ${{ inputs.ref }}
+          ref: ${{ needs.pick.outputs.ref }}
           fetch-depth: 1
 
       - name: Show build environment
@@ -111,7 +179,7 @@ jobs:
             -DCMAKE_C_COMPILER=gcc-12 \
             -DCMAKE_CXX_COMPILER=g++-12 \
             -DCMAKE_CUDA_HOST_COMPILER=g++-12 \
-            -DCMAKE_CUDA_ARCHITECTURES="${{ inputs.cuda_archs }}" \
+            -DCMAKE_CUDA_ARCHITECTURES="${{ env.ARCHS }}" \
             -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
             -DCMAKE_INSTALL_RPATH='$ORIGIN' \
             -DGGML_CUDA=ON \
@@ -177,7 +245,7 @@ jobs:
             echo "  build image   : nvidia/cuda:12.6.2-devel-ubuntu22.04 (glibc $(ldd --version | head -1 | awk '{print $NF}'))"
             echo "  compiler      : $(g++-12 --version | head -1)"
             echo "  cuda toolkit  : $(nvcc --version | tail -2 | head -1 | sed 's/^ *//')"
-            echo "  cuda archs    : ${{ inputs.cuda_archs }}"
+            echo "  cuda archs    : ${{ env.ARCHS }}"
             echo "  cmake         : $(cmake --version | head -1)"
             echo "  cuda linking  : cudart + cublas STATIC, NCCL off, only libcuda.so.1 at run time"
             echo "  rpath         : \$ORIGIN (binaries and libs must stay in the same directory)"
@@ -217,7 +285,7 @@ jobs:
           - build image: \`nvidia/cuda:12.6.2-devel-ubuntu22.04\` -> needs only **glibc 2.35** and **GLIBCXX 3.4.30**
           - CUDA runtime and cuBLAS are linked **statically**, so the only GPU dependency is the driver's \`libcuda.so.1\`
           - NCCL disabled, \`RUNPATH=\$ORIGIN\` (keep the binaries and the \`.so\` files in the same directory)
-          - built for \`CMAKE_CUDA_ARCHITECTURES=${{ inputs.cuda_archs }}\` (Tesla T10 / Turing and RTX 40xx), AVX2 CPU baseline
+          - built for \`CMAKE_CUDA_ARCHITECTURES=${{ env.ARCHS }}\` (Tesla T10 / Turing and RTX 40xx), AVX2 CPU baseline
 
           ### Asset
 
@@ -239,8 +307,8 @@ jobs:
       - name: Publish release (public download, no login, no expiry)
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: ${{ inputs.release_tag != '' && inputs.release_tag || format('{0}-cuda126', inputs.ref) }}
-          name: llama.cpp ${{ inputs.ref }} · linux x64 CUDA 12.6 (glibc 2.36 compatible)
+          tag_name: ${{ inputs.release_tag != '' && inputs.release_tag || format('{0}-cuda126', needs.pick.outputs.ref) }}
+          name: llama.cpp ${{ needs.pick.outputs.ref }} · linux x64 CUDA 12.6 (glibc 2.36 compatible)
           body_path: notes.md
           files: |
             dist/*.tar.gz
@@ -249,6 +317,6 @@ jobs:
 
       - name: Show release URL
         env:
-          TAG: ${{ inputs.release_tag != '' && inputs.release_tag || format('{0}-cuda126', inputs.ref) }}
+          TAG: ${{ inputs.release_tag != '' && inputs.release_tag || format('{0}-cuda126', needs.pick.outputs.ref) }}
         run: |
           echo "release: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
