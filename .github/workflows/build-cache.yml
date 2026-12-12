@@ -2,8 +2,7 @@ name: Build Actions Cache
 
 on:
   workflow_dispatch: # allows manual triggering
-  schedule:
-    - cron: '0 * * * *'
+  # schedule disabled: this fork does not use the upstream CI caches
 
 cache-mode: write
 permissions:
