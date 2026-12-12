@@ -35,6 +35,8 @@ on:
 permissions:
   contents: write
 
+run-name: build ${{ inputs.ref }}
+
 env:
   DEBIAN_FRONTEND: noninteractive
   REF: ${{ inputs.ref }}
