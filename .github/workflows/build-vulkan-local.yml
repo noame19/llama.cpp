@@ -1,0 +1,81 @@
+name: Build llama.cpp (Vulkan, STQ1_0)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - stq1_0
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config \
+            libvulkan-dev glslc spirv-headers libssl-dev
+
+      - name: Configure
+        run: |
+          BUILD_NUMBER="$(git rev-list --count HEAD)"
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DCMAKE_INSTALL_RPATH="\$ORIGIN" \
+            -DBUILD_SHARED_LIBS=ON \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_CPU_ALL_VARIANTS=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_VULKAN=ON \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_NUMBER="${BUILD_NUMBER}"
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Smoke test
+        run: |
+          ./build/bin/llama-cli --version
+          ./build/bin/llama-server --version
+          ls -la build/bin
+          if ldd build/bin/llama-cli | grep "not found"; then
+            exit 1
+          fi
+
+      - name: Package
+        run: |
+          set -eu
+          SHORT="$(git rev-parse --short HEAD)"
+          FULL="llama-stq1_0-${SHORT}-linux-x64-vulkan"
+          mkdir -p dist/payload
+          cp -a build/bin/. dist/payload/
+          cp -a LICENSE dist/payload/ 2>/dev/null || true
+          cat > dist/payload/BUILD-INFO.txt <<EOF
+          llama.cpp STQ1_0 Vulkan build
+            commit : $(git rev-parse HEAD)
+            runner : ubuntu-24.04
+            libs   : $FULL
+            run    : ./llama-cli -m model.gguf -ngl 0 --jinja -c 512
+          EOF
+          tar -czf "dist/${FULL}.tar.gz" -C dist/payload .
+          rm -rf dist/payload
+          cd dist
+          sha256sum -- ./*.tar.gz > SHA256SUMS.txt
+          ls -lh
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: llama-stq1_0-vulkan-linux-x64
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt
