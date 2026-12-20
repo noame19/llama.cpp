@@ -1,0 +1,243 @@
+name: Build loyal-6gb (x64 CUDA + Vulkan)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - loyal-6gb-explicit-post
+    paths:
+      - '.github/workflows/build-loyal-6gb.yml'
+
+permissions:
+  contents: read
+
+env:
+  DEBIAN_FRONTEND: noninteractive
+
+jobs:
+  cuda:
+    name: x64 CUDA (ubuntu 22.04, glibc 2.35)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
+    container:
+      image: nvidia/cuda:12.6.2-devel-ubuntu22.04
+    steps:
+      - name: Ensure git
+        run: |
+          if ! command -v git >/dev/null 2>&1; then
+            apt-get update
+            apt-get install -y --no-install-recommends \
+              git ca-certificates
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install toolchain
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential gcc-12 g++-12 ninja-build \
+            python3 python3-pip libssl-dev libgomp1 \
+            pkg-config ca-certificates
+          python3 -m pip install --no-cache-dir "cmake==3.31.6"
+
+      - name: Link CUDA runtime + cuBLAS statically
+        run: |
+          python3 - <<'PY'
+          import pathlib, sys
+          p = pathlib.Path("ggml/src/ggml-cuda/CMakeLists.txt")
+          src = p.read_text()
+          old = "    if (GGML_STATIC)\n"
+          if old not in src:
+              sys.exit("FAILED: GGML_STATIC branch not found: " + str(p))
+          new = ("    if (GGML_STATIC OR TRUE)  "
+                 "# patched: static cudart + cublas\n")
+          p.write_text(src.replace(old, new, 1))
+          print("patched", p)
+          PY
+
+      - name: Configure
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=gcc-12 \
+            -DCMAKE_CXX_COMPILER=g++-12 \
+            -DCMAKE_CUDA_HOST_COMPILER=g++-12 \
+            -DCMAKE_CUDA_ARCHITECTURES="75-real;89-real" \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+            -DGGML_CUDA=ON \
+            -DGGML_CUDA_NCCL=OFF \
+            -DGGML_NATIVE=OFF \
+            -DGGML_CUDA_CCCL_VERSION=v3.4.3 \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_OPENSSL=ON
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Package
+        run: |
+          set -eu
+          mkdir -p /tmp/cudastub
+          STUB="$(find /usr/local/cuda* -type f -name 'libcuda.so' \
+            -path '*stubs*' 2>/dev/null | head -1)"
+          if [ -n "$STUB" ]; then
+            ln -sf "$STUB" /tmp/cudastub/libcuda.so.1
+          fi
+          export LD_LIBRARY_PATH="/tmp/cudastub:${LD_LIBRARY_PATH:-}"
+
+          strip --strip-unneeded build/bin/llama-cli || true
+          for f in build/bin/*.so.*; do
+            [ -f "$f" ] && strip --strip-unneeded "$f" || true
+          done
+
+          mkdir -p dist out
+          cp -a build/bin/. out/
+          cp -a LICENSE out/ 2>/dev/null || true
+          GLIBC="$(ldd --version | head -1 | awk '{print $NF}')"
+          {
+            echo "llama.cpp build info"
+            echo "  repo          : ${GITHUB_REPOSITORY}"
+            echo "  commit        : ${GITHUB_SHA}"
+            echo "  branch        : ${GITHUB_REF_NAME}"
+            echo "  variant       : CUDA 12.6 static cudart+cublas"
+            echo "  cuda archs    : 75-real;89-real"
+            echo "  build image   : nvidia/cuda 12.6.2 / ubu22.04"
+            echo "  glibc         : ${GLIBC}"
+            echo "  compiler      : $(g++-12 --version | head -1)"
+            echo "  rpath         : \$ORIGIN"
+            echo
+            echo "run: ./llama-server -m loyal-6gb.gguf \\"
+            echo "  --host 0.0.0.0 --port 8080 -ngl 99 \\"
+            echo "  --flash-attn on --jinja \\"
+            echo "  --reasoning-format deepseek \\"
+            echo "  --temp 1.0 --top-p 0.95 --top-k 20 \\"
+            echo "  --min-p 0 --presence-penalty 1.5"
+          } > out/BUILD-INFO.txt
+          ldd build/bin/llama-server | sort > out/ldd.txt || true
+          tar -czf dist/llama-loyal-6gb-linux-x64-cuda.tar.gz \
+            -C out .
+          ls -lh dist/*.tar.gz
+
+      - name: Smoke test
+        run: |
+          set -eu
+          mkdir -p /tmp/cudastub
+          STUB="$(find /usr/local/cuda* -type f -name 'libcuda.so' \
+            -path '*stubs*' 2>/dev/null | head -1)"
+          if [ -n "$STUB" ]; then
+            ln -sf "$STUB" /tmp/cudastub/libcuda.so.1
+          fi
+          export LD_LIBRARY_PATH="/tmp/cudastub:${LD_LIBRARY_PATH:-}"
+          rm -rf /tmp/relocated && mkdir -p /tmp/relocated
+          tar -xzf dist/llama-loyal-6gb-linux-x64-cuda.tar.gz \
+            -C /tmp/relocated
+          cd /tmp/relocated
+          ./llama-cli --version
+          ./llama-server --version
+
+      - name: Upload CUDA artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: llama-loyal-6gb-linux-x64-cuda
+          path: dist/llama-loyal-6gb-linux-x64-cuda.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
+  vulkan:
+    name: x64 Vulkan (ubuntu 22.04, glibc 2.35)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential gcc-12 g++-12 ninja-build \
+            python3 python3-pip libssl-dev pkg-config \
+            ca-certificates glslc libvulkan-dev spirv-headers
+          python3 -m pip install --no-cache-dir "cmake==3.31.6"
+
+      - name: Configure
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=gcc-12 \
+            -DCMAKE_CXX_COMPILER=g++-12 \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+            -DGGML_VULKAN=ON \
+            -DGGML_NATIVE=OFF \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_OPENSSL=ON
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Package
+        run: |
+          set -eu
+          strip --strip-unneeded build/bin/llama-cli || true
+          for f in build/bin/*.so.*; do
+            [ -f "$f" ] && strip --strip-unneeded "$f" || true
+          done
+
+          mkdir -p dist out
+          cp -a build/bin/. out/
+          cp -a LICENSE out/ 2>/dev/null || true
+          GLIBC="$(ldd --version | head -1 | awk '{print $NF}')"
+          {
+            echo "llama.cpp build info"
+            echo "  repo          : ${GITHUB_REPOSITORY}"
+            echo "  commit        : ${GITHUB_SHA}"
+            echo "  branch        : ${GITHUB_REF_NAME}"
+            echo "  variant       : Vulkan x64"
+            echo "  build image   : ubuntu-22.04"
+            echo "  glibc         : ${GLIBC}"
+            echo "  compiler      : $(g++-12 --version | head -1)"
+            echo "  rpath         : \$ORIGIN"
+            echo
+            echo "runtime deps  : libvulkan.so.1 + Vulkan driver"
+            echo
+            echo "run: ./llama-server -m loyal-6gb.gguf \\"
+            echo "  --host 0.0.0.0 --port 8080 -ngl 99 \\"
+            echo "  --flash-attn on --jinja \\"
+            echo "  --reasoning-format deepseek \\"
+            echo "  --temp 1.0 --top-p 0.95 --top-k 20 \\"
+            echo "  --min-p 0 --presence-penalty 1.5"
+          } > out/BUILD-INFO.txt
+          ldd build/bin/llama-server | sort > out/ldd.txt || true
+          tar -czf dist/llama-loyal-6gb-linux-x64-vulkan.tar.gz \
+            -C out .
+          ls -lh dist/*.tar.gz
+
+      - name: Smoke test
+        run: |
+          set -eu
+          rm -rf /tmp/relocated && mkdir -p /tmp/relocated
+          tar -xzf dist/llama-loyal-6gb-linux-x64-vulkan.tar.gz \
+            -C /tmp/relocated
+          cd /tmp/relocated
+          ./llama-cli --version
+          ./llama-server --version
+
+      - name: Upload Vulkan artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: llama-loyal-6gb-linux-x64-vulkan
+          path: dist/llama-loyal-6gb-linux-x64-vulkan.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
